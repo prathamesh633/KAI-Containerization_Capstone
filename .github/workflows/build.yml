@@ -17,7 +17,7 @@ jobs:
 
       - name: Build Docker image
         run: |
-          docker build -t ${{ secrets.DOCKER_USERNAME }}/frontend_app:${VERSION_TAG} . 2>&1 | tee build.log
+          docker build -t ${{ secrets.DOCKER_USERNAME }}/frontend_app:${{ env.VERSION_TAG }} . 2>&1 | tee build.log
 
       - name: Upload build.log output as artifact
         if: always()

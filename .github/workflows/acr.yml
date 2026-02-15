@@ -24,13 +24,13 @@ jobs:
 
       - name: Build Docker image
         run: |
-          docker build -t ${{ secrets.REGISTRY_LOGIN_SERVER }}/frontend_app:${env.VERSION_TAG} .
+          docker build -t ${{ secrets.REGISTRY_LOGIN_SERVER }}/frontend_app:${{ env.VERSION_TAG }}} .
 
       # Scan image with Trivy
       - name: Scan Docker image for vulnerabilities
         uses: aquasecurity/trivy-action@0.20.0
         with:
-          image-ref: ${{ secrets.REGISTRY_LOGIN_SERVER }}/frontend_app:${env.VERSION_TAG}
+          image-ref: ${{ secrets.REGISTRY_LOGIN_SERVER }}/frontend_app:${{ env.VERSION_TAG }}
           severity: CRITICAL,HIGH
           format: table
           output: trivy-report.txt
@@ -48,4 +48,4 @@ jobs:
           # Authenticate Docker to ACR
           az acr login --name ${{ secrets.ACR_NAME }}
           # Push the image to ACR
-          docker push ${{ secrets.REGISTRY_LOGIN_SERVER }}/frontend_app:${env.VERSION_TAG}
+          docker push ${{ secrets.REGISTRY_LOGIN_SERVER }}/frontend_app:${{ env.VERSION_TAG }}
