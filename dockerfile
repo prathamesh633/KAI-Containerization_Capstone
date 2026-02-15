@@ -60,4 +60,4 @@ EXPOSE 3000
 STOPSIGNAL SIGTERM
 
 # Start application with wait-for-it script
-CMD ["./wait-for-it.sh", "db:3306", "--timeout=60", "--", "npm", "start"]
+CMD ["./wait-for-it.sh", "db:5432", "--timeout=60", "--", "npm", "start"]

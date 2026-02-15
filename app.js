@@ -1,6 +1,6 @@
 require('dotenv').config();
 const express = require('express');
-const mysql = require('mysql2/promise');
+const { Pool } = require('pg');
 const bodyParser = require('body-parser');
 const path = require('path');
 
@@ -47,6 +47,8 @@ function shutdown() {
 // --- Middleware ---
 app.use(bodyParser.urlencoded({ extended: true, limit: '10mb' }));
 app.use(express.json({ limit: '10mb' }));
+// Serve static files relative to the current directory
+// This fixes issue where static files weren't found if cwd wasn't correct
 app.use(express.static(path.join(__dirname, 'public')));
 
 // CORS middleware
@@ -77,37 +79,44 @@ app.use((err, req, res, next) => {
   });
 });
 
-// --- MySQL Connection Pool ---
+// --- PostgreSQL Connection Pool ---
 const dbConfig = {
   host: process.env.DB_HOST,
-  port: process.env.DB_PORT || 3306,
+  port: process.env.DB_PORT || 5432,
   user: process.env.DB_USER,
   password: process.env.DB_PASSWORD,
   database: process.env.DB_NAME,
-  waitForConnections: true,
-  connectionLimit: NODE_ENV === 'production' ? 3 : 2, // Reduced for t2.micro
-  queueLimit: 0,
-  enableKeepAlive: true,
-  keepAliveInitialDelay: 0
+  max: NODE_ENV === 'production' ? 3 : 2, // Connection limit
+  idleTimeoutMillis: 30000,
+  connectionTimeoutMillis: 2000,
 };
 
-pool = mysql.createPool(dbConfig);
+pool = new Pool(dbConfig);
+
+// Handle pool errors
+pool.on('error', (err, client) => {
+  console.error('❌ Unexpected error on idle client', err);
+  process.exit(-1);
+});
 
 async function testPoolConnection() {
-  try {
-    const connection = await pool.getConnection();
-    await connection.ping();
-    connection.release();
-    console.log('✅ Connected to MySQL successfully!');
-    initializeDatabase();
-  } catch (err) {
-    console.error('⚠️ MySQL pool connection failed:', err.message);
-    if (err.code === 'ECONNREFUSED') {
-      console.log('🔄 Retrying MySQL connection in 5 seconds...');
-      setTimeout(testPoolConnection, 5000);
-    } else {
-      console.error('❌ Fatal database error:', err);
-      process.exit(1);
+  let retries = 5;
+  while (retries > 0) {
+    try {
+      const client = await pool.connect();
+      console.log('✅ Connected to PostgreSQL successfully!');
+      client.release();
+      await initializeDatabase();
+      return;
+    } catch (err) {
+      console.error(`⚠️ PostgreSQL pool connection failed: ${err.message}`);
+      retries--;
+      if (retries === 0) {
+        console.error('❌ Fatal database error:', err);
+        process.exit(1);
+      }
+      console.log(`🔄 Retrying PostgreSQL connection in 5 seconds... (${retries} attempts left)`);
+      await new Promise(resolve => setTimeout(resolve, 5000));
     }
   }
 }
@@ -118,17 +127,20 @@ testPoolConnection();
 async function initializeDatabase() {
   const initTableSQL = `
   CREATE TABLE IF NOT EXISTS users (
-    id INT AUTO_INCREMENT PRIMARY KEY,
+    id SERIAL PRIMARY KEY,
     name VARCHAR(100) NOT NULL,
     age INT NOT NULL,
     city VARCHAR(100) NOT NULL,
-    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-    INDEX idx_name (name),
-    INDEX idx_city (city)
-  ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`;
+    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+  );
+  
+  -- Create indexes if they don't exist
+  CREATE INDEX IF NOT EXISTS idx_name ON users (name);
+  CREATE INDEX IF NOT EXISTS idx_city ON users (city);
+  `;
 
   try {
-    await pool.execute(initTableSQL);
+    await pool.query(initTableSQL);
     console.log('✅ Table "users" is ready');
   } catch (err) {
     console.error('❌ Error creating table:', err.message);
@@ -144,7 +156,7 @@ app.get('/', (req, res) => {
 // Handle form submission
 app.post('/submit', async (req, res) => {
   const { name, age, city } = req.body;
-  
+
   // Input validation
   if (!name || !age || !city) {
     return res.status(400).json({
@@ -152,25 +164,25 @@ app.post('/submit', async (req, res) => {
       missing: { name: !name, age: !age, city: !city }
     });
   }
-  
+
   // Sanitize inputs
   const sanitizedName = name.trim().substring(0, 100);
   const sanitizedAge = parseInt(age);
   const sanitizedCity = city.trim().substring(0, 100);
-  
+
   // Enhanced validation
   if (sanitizedName.length === 0 || sanitizedName.length > 100) {
     return res.status(400).json({
       error: 'Name must be between 1 and 100 characters'
     });
   }
-  
+
   if (isNaN(sanitizedAge) || sanitizedAge < 0 || sanitizedAge > 120) {
     return res.status(400).json({
       error: 'Age must be a positive integer between 0 and 120'
     });
   }
-  
+
   if (sanitizedCity.length === 0 || sanitizedCity.length > 100) {
     return res.status(400).json({
       error: 'City must be between 1 and 100 characters'
@@ -178,16 +190,16 @@ app.post('/submit', async (req, res) => {
   }
 
   try {
-    const sql = 'INSERT INTO users (name, age, city) VALUES (?, ?, ?)';
-    const [result] = await pool.execute(sql, [sanitizedName, sanitizedAge, sanitizedCity]);
-    
+    const sql = 'INSERT INTO users (name, age, city) VALUES ($1, $2, $3) RETURNING id';
+    const result = await pool.query(sql, [sanitizedName, sanitizedAge, sanitizedCity]);
+
     console.log(`✅ User added: ${sanitizedName}, ${sanitizedAge}, ${sanitizedCity}`);
-    
+
     // Return JSON response for API calls, HTML for form submissions
     if (req.headers.accept && req.headers.accept.includes('application/json')) {
       res.status(201).json({
         success: true,
-        user: { id: result.insertId, name: sanitizedName, age: sanitizedAge, city: sanitizedCity }
+        user: { id: result.rows[0].id, name: sanitizedName, age: sanitizedAge, city: sanitizedCity }
       });
     } else {
       res.send(`
@@ -225,7 +237,7 @@ app.post('/submit', async (req, res) => {
             <a href="/users" class="text-indigo-600 hover:text-indigo-700 font-medium">View All Users</a>
           </div>
         </div>
-        <p class="text-center text-xs text-slate-500 mt-6">Node.js • Express • MySQL</p>
+        <p class="text-center text-xs text-slate-500 mt-6">Node.js • Express • PostgreSQL</p>
       </div>
     </div>
   </div>
@@ -272,18 +284,18 @@ app.get('/users', async (req, res) => {
   const page = parseInt(req.query.page) || 1;
   const limit = Math.min(parseInt(req.query.limit) || 20, 50); // Reduced from 50 to 20, max 50
   const offset = (page - 1) * limit;
-  
+
   try {
     // Count total users
-    const [countResult] = await pool.execute('SELECT COUNT(*) as total FROM users');
-    const total = countResult[0].total;
-    
+    const countResult = await pool.query('SELECT COUNT(*) as total FROM users');
+    const total = parseInt(countResult.rows[0].total);
+
     // Get paginated users
-    const sql = `SELECT * FROM users ORDER BY created_at DESC LIMIT ${parseInt(limit)} OFFSET ${parseInt(offset)}`;
-    const [results] = await pool.execute(sql);
-    
+    const sql = 'SELECT * FROM users ORDER BY created_at DESC LIMIT $1 OFFSET $2';
+    const result = await pool.query(sql, [limit, offset]);
+
     res.json({
-      users: results,
+      users: result.rows,
       pagination: {
         page,
         limit,
@@ -308,12 +320,12 @@ app.get('/health', async (req, res) => {
     environment: NODE_ENV,
     database: 'connected'
   };
-  
+
   // Check database connection
   try {
-    const connection = await pool.getConnection();
-    await connection.ping();
-    connection.release();
+    const client = await pool.connect();
+    await client.query('SELECT 1');
+    client.release();
     res.json(health);
   } catch (err) {
     health.status = 'error';
